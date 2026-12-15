@@ -22,12 +22,10 @@ def row(aid, title, end="2099.01.20", start="2099.01.01", ministry="과학기술
 @pytest.fixture(autouse=True)
 def isolate(monkeypatch):
     S._CACHE.clear()
-    S._TOTALS.clear()
     monkeypatch.setattr(S, "_today", lambda: TODAY)
     monkeypatch.setattr(S, "PAGE_PAUSE", 0)
     yield
     S._CACHE.clear()
-    S._TOTALS.clear()
 
 
 def fake_pages(monkeypatch, pages, total=None, fail_at=None, empty_from=None):
@@ -263,8 +261,9 @@ def test_parse_detail_front_page_is_none():
 
 
 class Resp:
-    def __init__(self, text="", status=200, js=None):
+    def __init__(self, text="", status=200, js=None, url="https://www.iris.go.kr/x", history=()):
         self.text, self.status_code, self._js = text, status, js
+        self.url, self.history = url, list(history)
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -292,10 +291,19 @@ def test_detail_found_not_found_and_failure(monkeypatch):
     out = S.announcement_detail("123", max_chars=20)
     assert "Attachments (2)" in out and "2.0 MB" in out and "truncated" in out
     assert "0000000000" not in out
-    monkeypatch.setattr(S, "_sess", lambda: Sess(Resp("<html>front</html>")))
+    # an unknown id: IRIS redirects to its front page
+    front = Resp('<html><div id="main">front</div></html>', url="https://www.iris.go.kr/main.do?lic=x",
+                 history=[Resp(status=302)])
+    monkeypatch.setattr(S, "_sess", lambda: Sess(front))
     assert "no public announcement page" in S.announcement_detail("999")
-    monkeypatch.setattr(S, "_sess", lambda: Sess(Resp('<h3 class="title_h1">사업공고</h3><div>new layout</div>')))
-    with pytest.raises(RuntimeError, match="layout has changed"):
+    # any other page without the announcement frame is no verdict, not "not found"
+    for other in ('<h3 class="title_h1">사업공고</h3><div>new layout</div>', "<html>maintenance</html>"):
+        monkeypatch.setattr(S, "_sess", lambda o=other: Sess(Resp(o)))
+        with pytest.raises(RuntimeError, match="No verdict.*layout"):
+            S.announcement_detail("123")
+    # frame present, fields gone
+    monkeypatch.setattr(S, "_sess", lambda: Sess(Resp('<div class="tstyle_view"><ul></ul></div>')))
+    with pytest.raises(RuntimeError, match="no fields"):
         S.announcement_detail("123")
     assert "must" in S.announcement_detail("123", max_chars=-1)
     monkeypatch.setattr(S, "_sess", lambda: Sess(RuntimeError("timeout")))
@@ -362,3 +370,129 @@ def test_iris_raw_cut_is_stated(monkeypatch):
     monkeypatch.setattr(S, "_iris_page", lambda c, p: small)
     json.loads(S.iris_raw())
     assert "must" in S.iris_raw(status="x")
+
+
+# ---- failure modes added after external review ----------------------------------------
+def test_empty_first_page_is_no_verdict(monkeypatch):
+    calls = fake_pages(monkeypatch, [[], [row("2", "b")]], total=25)
+    with pytest.raises(RuntimeError, match="No verdict.*page 1 came back empty"):
+        S.search_announcements()
+    assert calls == [("ancmIng", 1)]  # stopped at once
+    assert not S._CACHE
+
+
+def test_page_count_follows_record_count(monkeypatch):
+    pages = [[row(f"{p}-{i}", "t") for i in range(10)] for p in range(1, 4)]
+    calls = []
+
+    def f(code, page):
+        calls.append(page)
+        return {"paginationInfo": {"totalRecordCount": 30, "totalPageCount": 1},  # understated
+                "listBsnsAncmBtinSitu": pages[page - 1]}
+    monkeypatch.setattr(S, "_iris_page", f)
+    rows, warn, _ = S._iris_rows("open", 15)
+    assert len(rows) == 30 and warn == "" and calls == [1, 2, 3]
+
+
+def test_expired_session_is_renewed_once(monkeypatch):
+    seen = []
+
+    def once(code, page):
+        seen.append(S._session)
+        if len(seen) == 1:
+            raise RuntimeError("IRIS returned non-JSON")
+        return {"paginationInfo": {"totalRecordCount": 0}, "listBsnsAncmBtinSitu": []}
+    monkeypatch.setattr(S, "_iris_page_once", once)
+    S._session = object()
+    assert S._iris_page("ancmIng", 1)["paginationInfo"]["totalRecordCount"] == 0
+    assert seen[1] is None  # the old session was dropped before the retry
+
+
+def test_repeated_ids_flagged_even_when_incomplete(monkeypatch):
+    fake_pages(monkeypatch, [[row("1", "a"), row("1", "a")]], total=5)
+    rows, warn, info = S._iris_rows("open", 15)
+    assert "INCOMPLETE" in warn and "appeared twice" in warn and info == ""
+    assert len(rows) == 1
+
+
+def test_missing_id_does_not_become_none(monkeypatch):
+    g = S._norm({"ancmId": None, "ancmTl": "x"})
+    assert g["id"] == "" and "None" not in g["url"]
+
+
+def test_open_sort_puts_passed_deadlines_last(monkeypatch):
+    fake_pages(monkeypatch, [[row("1", "a", end="2099.01.05"), row("2", "b", end="2099.01.20")]])
+    out = S.search_announcements()
+    assert out.index("id=2") < out.index("id=1")
+
+
+@pytest.mark.parametrize("t", ["(02) 123-4567", "(02)1234-5678", "0505-123-4567", "031.123.4567",
+                               "010 1234 5678", "tel:02-123-4567"])
+def test_phone_forms_are_masked(t):
+    assert S.mask_contacts(t).count("[phone]") == 1
+
+
+def test_email_masked_before_phone():
+    m = S.mask_contacts("kim01012345678@iris.kr")
+    assert m == "[e-mail]"
+    assert S.mask_contacts("사업번호 RS-2099-00123456") == "사업번호 RS-2099-00123456"
+
+
+def test_text_handles_unclosed_rows():
+    t = S._text("<table><tr><td>a</td><td>b</td><tr><td>c</td><td>d</td></table>")
+    assert t.splitlines() == ["a | b", "c | d"]
+
+
+def test_body_ends_at_comment_marker():
+    page = (FIX / "view_synthetic.html").read_text(encoding="utf-8")
+    cut = page[: page.index('<div class="add_file_list">')] + "끝<!--//tstyle_view--><p>footer</p>"
+    d = S.parse_detail(cut)
+    assert d["body"].endswith("끝") and "footer" not in d["body"]
+
+
+def test_msit_empty_first_page_is_no_verdict(monkeypatch):
+    monkeypatch.setenv("DATA_GO_KR_KEY", "k")
+    monkeypatch.setattr(S.requests, "get", lambda *a, **k: Resp("{}", 200, msit_body([], total=4000)))
+    with pytest.raises(RuntimeError, match="No verdict.*empty"):
+        S.msit_announcements()
+
+
+def test_msit_end_of_feed_is_not_a_warning(monkeypatch):
+    monkeypatch.setenv("DATA_GO_KR_KEY", "k")
+
+    def get(url, params, **k):
+        return Resp("{}", 200, msit_body([{"subject": "x"}] if params["pageNo"] == 1 else [], total=1))
+    monkeypatch.setattr(S.requests, "get", get)
+    out = S.msit_announcements(1, 3)
+    assert "WARNING" not in out and "1 shown of 1 read" in out
+
+
+def test_msit_missing_result_code_is_no_verdict(monkeypatch):
+    monkeypatch.setenv("DATA_GO_KR_KEY", "k")
+    monkeypatch.setattr(S.requests, "get", lambda *a, **k: Resp("{}", 200, msit_body([{"subject": "x"}], rc="")))
+    with pytest.raises(RuntimeError, match="No verdict.*resultCode"):
+        S.msit_announcements()
+
+
+def test_msit_masks_contacts_in_rows(monkeypatch):
+    monkeypatch.setenv("DATA_GO_KR_KEY", "k")
+    monkeypatch.setattr(S.requests, "get", lambda *a, **k: Resp(
+        "{}", 200, msit_body([{"subject": "문의 02-123-4567", "deptName": "a@b.kr"}], total=1)))
+    out = S.msit_announcements()
+    assert "4567" not in out and "a@b.kr" not in out
+
+
+def test_raw_key_forms_are_redacted(monkeypatch):
+    monkeypatch.setenv("DATA_GO_KR_KEY", "AbC%2Bx%2F")
+    text = "AbC%2Bx%2F AbC+x/ abc AbC%2bx%2f AbC%252Bx%252F serviceKey=zzz"
+    out = S._redact_key(text)
+    assert "AbC" not in out and "zzz" not in out
+
+
+def test_source_status_redacts(monkeypatch):
+    monkeypatch.setenv("DATA_GO_KR_KEY", "SECRETKEY")
+    monkeypatch.setattr(S, "_iris_page", lambda c, p: {"paginationInfo": {"totalRecordCount": 1}})
+    monkeypatch.setattr(S.requests, "get", lambda *a, **k: Resp(
+        "{}", 200, {"response": [{"header": {"resultCode": "99", "resultMsg": "bad SECRETKEY"}}, {"body": {}}]}))
+    out = S.source_status()
+    assert "resultCode=99" in out and "SECRETKEY" not in out

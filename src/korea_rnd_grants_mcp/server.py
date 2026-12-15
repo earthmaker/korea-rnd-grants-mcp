@@ -55,49 +55,73 @@ MSIT_URL = "https://apis.data.go.kr/1721000/msitannouncementinfo/businessAnnounc
 MSIT_PAGE_SIZE = 10  # fixed by the server; numOfRows is ignored
 
 _session: Optional[requests.Session] = None
-_CACHE: dict[tuple[str, int], tuple[float, list[dict]]] = {}
+# (status code, max_pages) -> (time, rows, server total)
+_CACHE: dict[tuple[str, int], tuple[float, list[dict], Optional[int]]] = {}
 _CACHE_TTL = 600
 
 
 def _no_verdict(what: str, err: object) -> RuntimeError:
-    """A failed lookup is not an empty result. Raise so the caller cannot read it as 'none found'."""
+    """A failed lookup is not an empty result. Raise so the caller cannot read it as 'none found'.
+    Callers raise it `from None`: a chained exception would carry the request URL, key included."""
     return RuntimeError(_redact_key(f"No verdict: could not query {what} (this is not an absence): {err}"))
 
 
 def _redact_key(text: str) -> str:
     """Never let the data.go.kr key reach the model: request errors quote the full URL."""
     from urllib.parse import quote
-    key = _datago_key()
-    if key:
-        for form in {key, quote(key, safe=""), quote(quote(key, safe=""), safe="")}:
-            text = text.replace(form, "***")
-    return re.sub(r"(serviceKey=)[^&\s'\"]+", r"\1***", text)
+    raw = (os.environ.get("DATA_GO_KR_KEY") or "").strip()
+    forms: set[str] = set()
+    for k in {raw, _datago_key()}:
+        if not k:
+            continue
+        once = quote(k, safe="")
+        twice = quote(once, safe="")
+        forms |= {k, once, twice, once.lower(), twice.lower(),
+                  re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), once)}
+    for form in sorted(forms, key=len, reverse=True):  # longest first, so a short form never splits a long one
+        text = text.replace(form, "***")
+    return re.sub(r"(serviceKey=)[^&\s'\"]+", r"\1***", text, flags=re.IGNORECASE)
+
+
+def _new_session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update({"User-Agent": USER_AGENT})
+    try:
+        s.get(IRIS_LISTVIEW, timeout=20)  # picks up the session cookie the list endpoint expects
+    except requests.RequestException:
+        pass
+    return s
 
 
 def _sess() -> requests.Session:
     global _session
     if _session is None:
-        s = requests.Session()
-        s.headers.update({"User-Agent": USER_AGENT})
-        try:
-            s.get(IRIS_LISTVIEW, timeout=20)  # picks up the session cookie the list endpoint expects
-        except requests.RequestException:
-            pass
-        _session = s
+        _session = _new_session()
     return _session
 
 
-def _iris_page(code: str, page: int) -> dict:
+def _iris_page_once(code: str, page: int) -> dict:
     body = {"pageIndex": str(page), "prgmId": "", "bsnsAncmTap": "1", "ancmPrg": code}
     r = _sess().post(IRIS_LIST, data=body, headers=_IRIS_HDR, timeout=25)
     r.raise_for_status()
     try:
         d = r.json()
-    except ValueError as e:
-        raise RuntimeError(f"IRIS returned non-JSON (HTTP {r.status_code}, {len(r.text)} bytes)") from e
+    except ValueError:
+        raise RuntimeError(f"IRIS returned non-JSON (HTTP {r.status_code}, {len(r.text)} bytes)") from None
     if not isinstance(d, dict) or "paginationInfo" not in d:
         raise RuntimeError("IRIS response has no paginationInfo; the endpoint format may have changed")
     return d
+
+
+def _iris_page(code: str, page: int) -> dict:
+    """One list page. A non-JSON answer is usually an expired session: start a new one and retry once."""
+    global _session
+    try:
+        return _iris_page_once(code, page)
+    except RuntimeError:
+        _session = None
+        time.sleep(PAGE_PAUSE)
+        return _iris_page_once(code, page)
 
 
 def _iris_rows(status: str, max_pages: int) -> tuple[list[dict], str, str]:
@@ -116,18 +140,27 @@ def _iris_rows(status: str, max_pages: int) -> tuple[list[dict], str, str]:
     now = time.time()
     hit = _CACHE.get(key)
     if hit and now - hit[0] < _CACHE_TTL:
-        rows = hit[1]
-        return rows, "", _cap_info(status, rows, max_pages)
+        return hit[1], "", _cap_info(status, hit[1], hit[2], max_pages)
     first = _iris_page(code, 1)
     rows: list[dict] = list(first.get("listBsnsAncmBtinSitu") or [])
     pag = first.get("paginationInfo") or {}
-    total_pages = int(pag.get("totalPageCount") or 1)
     try:
         expected: Optional[int] = int(pag.get("totalRecordCount"))
     except (TypeError, ValueError):
         expected = None
+    try:
+        total_pages = int(pag.get("totalPageCount") or 1)
+    except (TypeError, ValueError):
+        total_pages = 1
+    if expected is not None:  # do not trust totalPageCount alone; the record count decides
+        total_pages = max(total_pages, -(-expected // PAGE_SIZE))
     want = min(total_pages, max_pages)
     warn = ""
+    if not rows and expected:
+        # page 1 empty while the server says there are calls: reading on cannot help
+        warn = (f"IRIS said {expected} announcements but page 1 came back empty, with no error "
+                "(an expired session, a login page or a format change look like this).")
+        want = 1
     for p in range(2, want + 1):
         time.sleep(PAGE_PAUSE)
         try:
@@ -138,7 +171,9 @@ def _iris_rows(status: str, max_pages: int) -> tuple[list[dict], str, str]:
                     "Not cached; calling again retries.")
             break
     else:
-        if expected is None:
+        if warn:
+            pass
+        elif expected is None:
             warn = ("IRIS gave no totalRecordCount, so completeness cannot be checked "
                     f"({len(rows)} collected). Not cached.")
         else:
@@ -148,26 +183,22 @@ def _iris_rows(status: str, max_pages: int) -> tuple[list[dict], str, str]:
                         f"but only {len(rows)} arrived, with no error. The list below is INCOMPLETE "
                         "(an expired session, a login page or a format change look like this). "
                         "Not cached; calling again retries.")
-    if not warn:
-        ids = [str(a.get("ancmId")) for a in rows]
-        dup = len(ids) - len(set(ids))
-        if dup:
-            warn = (f"{dup} announcement(s) appeared twice: the list changed while it was being read, "
-                    "so some may be missing. Not cached; calling again retries.")
-            seen: set = set()
-            rows = [a for a in rows if not (str(a.get("ancmId")) in seen or seen.add(str(a.get("ancmId"))))]
-    if not warn:
-        _CACHE[key] = (now, rows)
-        # remember the server total for the info line
-        _TOTALS[code] = expected
-    return rows, warn, _cap_info(status, rows, max_pages)
+    # repeated ids are checked even when something else already failed
+    ids = [str(a.get("ancmId") or "") for a in rows]
+    dup = len(ids) - len(set(ids))
+    if dup:
+        warn = ((warn + " Also: ") if warn else "") + (
+            f"{dup} announcement(s) appeared twice: the list changed while it was being read, "
+            "so some may be missing. Not cached; calling again retries.")
+        seen: set = set()
+        rows = [a for a in rows if not (str(a.get("ancmId") or "") in seen or seen.add(str(a.get("ancmId") or "")))]
+    if warn:
+        return rows, warn, ""  # no cap line: the shortfall is not by design
+    _CACHE[key] = (now, rows, expected)
+    return rows, "", _cap_info(status, rows, expected, max_pages)
 
 
-_TOTALS: dict[str, Optional[int]] = {}
-
-
-def _cap_info(status: str, rows: list[dict], max_pages: int) -> str:
-    total = _TOTALS.get(STATUS_CODES[status])
+def _cap_info(status: str, rows: list[dict], total: Optional[int], max_pages: int) -> str:
     if total is not None and len(rows) < total:
         return (f"Read the most recent {len(rows)} of {total} {STATUS_LABEL[status]} announcements "
                 f"(max_pages={max_pages}, 10 per page). Older ones were not searched.")
@@ -206,7 +237,7 @@ def _dday_txt(dd: Optional[int]) -> str:
 def _norm(a: dict) -> dict:
     end = a.get("rcveEndDe", "")
     return {
-        "id": str(a.get("ancmId", "")),
+        "id": str(a.get("ancmId") or ""),
         "title": a.get("ancmTl", "") or "",
         "ministry": a.get("blngGovdSeNm", "") or "",
         "agency": a.get("sorgnNm", "") or "",
@@ -216,7 +247,7 @@ def _norm(a: dict) -> dict:
         "open_until": end or "",
         "days_left": _days_left(end),
         "call_type": a.get("pbofrTpSeNmLst", "") or "",
-        "url": f"{IRIS_VIEW}?ancmId={a.get('ancmId', '')}",
+        "url": f"{IRIS_VIEW}?ancmId={a.get('ancmId') or ''}",
     }
 
 
@@ -260,8 +291,9 @@ def _fmt(g: dict, hits: Optional[list[str]] = None, show_days: bool = True) -> s
 
 
 def _neg_date(s: str) -> int:
+    """Sort key for newest first; undated rows go last."""
     d = _parse_date(s)
-    return -d.toordinal() if d else 0
+    return -d.toordinal() if d else 1
 
 
 def _bad_choice(name: str, value: str, allowed) -> Optional[str]:
@@ -311,7 +343,10 @@ def search_announcements(query: str = "", status: str = "open", match: str = "an
     try:
         raw, warn, info = _iris_rows(status, pages)
     except Exception as e:  # noqa: BLE001
-        raise _no_verdict("the IRIS announcement list", f"{type(e).__name__}: {e}") from e
+        raise _no_verdict("the IRIS announcement list", f"{type(e).__name__}: {e}") from None
+    if not raw and warn:
+        # nothing usable arrived: an empty answer here would read as "no calls"
+        raise _no_verdict("the IRIS announcement list", warn)
 
     rows = [_norm(a) for a in raw]
     tests = [g for g in rows if is_test_announcement(g["title"])]
@@ -329,10 +364,12 @@ def search_announcements(query: str = "", status: str = "open", match: str = "an
         scored.append((g, hits))
 
     def soon(g):
-        return g["days_left"] if g["days_left"] is not None else 10**6
+        # unknown or already-passed deadlines go last
+        dl = g["days_left"]
+        return dl if dl is not None and dl >= 0 else 10**6
 
     if status == "closed" and order == "deadline":
-        scored.sort(key=lambda x: x[0]["posted"], reverse=True)
+        scored.sort(key=lambda x: _neg_date(x[0]["posted"]))
         axis = "newest posting first"
     elif order == "relevance" and status == "closed":
         scored.sort(key=lambda x: (-len(x[1]), _neg_date(x[0]["posted"])))
@@ -388,12 +425,15 @@ _BODY_END = ('class="add_file_list"', 'id="fileControl"', "<!--//tstyle_view-->"
 # Header fields that name a person or a phone line are skipped. Phone numbers and e-mail
 # addresses written anywhere else (fields or announcement text) are masked.
 _CONTACT_WORDS = ("담당", "연락", "문의", "전화", "이메일", "메일", "e-mail", "email")
-_PHONE_RE = re.compile(r"(?<![\d-])(?:0\d{1,2}[-.)\s]?\d{3,4}[-.\s]?\d{4}|0\d{8,10})(?![\d-])")
-_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# Korean numbers: 02-123-4567, (02) 1234-5678, 031.123.4567, 010 1234 5678, 0505-123-4567, 0212345678.
+_PHONE_RE = re.compile(r"(?<![\w-])\(?0\d{1,3}\)?[-.\s]{0,2}\d{3,4}[-.\s]?\d{4}(?![\w-])"
+                       r"|(?<![\w-])0\d{8,11}(?![\w-])")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 
 
 def mask_contacts(text: str) -> str:
-    return _EMAIL_RE.sub("[e-mail]", _PHONE_RE.sub("[phone]", text))
+    # e-mail first, so digits inside an address are not mistaken for a phone number
+    return _PHONE_RE.sub("[phone]", _EMAIL_RE.sub("[e-mail]", text or ""))
 
 
 _ROW = ""   # private-use markers survive whitespace clean-up
@@ -403,7 +443,7 @@ _CELL = ""
 def _text(fragment: str) -> str:
     """HTML to plain text. Table rows become one line each, cells joined by ' | '."""
     s = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", "", fragment)
-    s = re.sub(r"(?i)</tr>", _ROW, s)
+    s = re.sub(r"(?i)</tr>|<tr(?:\s[^>]*)?>", _ROW, s)
     s = re.sub(r"(?i)</t[dh]>", _CELL, s)
     s = re.sub(r"(?i)<br\s*/?>|</p>|</li>|</h\d>|</div>|</table>", "\n", s)
     s = re.sub(r"<[^>]+>", "", s)
@@ -412,7 +452,9 @@ def _text(fragment: str) -> str:
     # inside a cell, line breaks become spaces; cells and rows get their own separators
     s = re.sub(r"\s*" + _CELL + r"\s*", _CELL, s)
     s = re.sub(r"\s*" + _ROW + r"\s*", _ROW, s)
-    s = re.sub(_CELL + _ROW, _ROW, s)
+    s = re.sub(_ROW + "+", _ROW, s)
+    s = re.sub(_CELL + r"(?=" + _ROW + r"|\n|$)", "", s)  # no empty cell at a row's end
+    s = s.strip(_ROW)
     s = re.sub(r"(?<=[^\n" + _ROW + r"])\n(?=[^\n]*" + _CELL + r")", " ", s)
     s = s.replace(_CELL, " | ").replace(_ROW, "\n")
     s = re.sub(r"\n\s*\n+", "\n\n", s)
@@ -442,7 +484,10 @@ def parse_detail(page: str) -> Optional[dict]:
         ends = [page.find(m, b0) for m in _BODY_END]
         ends = [e for e in ends if e > 0]
         if ends:
-            b1 = page.rfind("<", b0, min(ends))
+            first = min(ends)
+            # a marker that is itself a tag or comment ends the text right there; an attribute
+            # marker ends it at the start of the tag that carries it
+            b1 = first if page.startswith("<", first) else page.rfind("<", b0, first)
             body = mask_contacts(_text(page[b0:b1]))
         else:
             body = None  # no end marker: the layout changed; better no text than the whole site menu
@@ -450,6 +495,12 @@ def parse_detail(page: str) -> Optional[dict]:
     links = len(re.findall(r"f_bsnsAncm_downloadAtchFile\('", page))
     return {"fields": fields, "body": body, "attachments": attachments,
             "unparsed_attachments": max(0, links - len(attachments))}
+
+
+def is_front_page(r: requests.Response) -> bool:
+    """True when IRIS answered with its front page, which is where an unknown id is redirected."""
+    redirected = any(h.status_code in (301, 302, 303, 307, 308) for h in (r.history or []))
+    return (redirected and "main.do" in (r.url or "")) or 'id="main"' in (r.text or "")
 
 
 def _size(n: int) -> str:
@@ -476,14 +527,20 @@ def announcement_detail(announcement_id: str, max_chars: int = 4000) -> str:
         r = _sess().post(IRIS_VIEW, data={"ancmId": aid}, headers={"Referer": IRIS_LISTVIEW}, timeout=25)
         r.raise_for_status()
     except Exception as e:  # noqa: BLE001
-        raise _no_verdict(f"IRIS announcement {aid}", f"{type(e).__name__}: {e}") from e
+        raise _no_verdict(f"IRIS announcement {aid}", f"{type(e).__name__}: {e}") from None
     d = parse_detail(r.text)
-    if d is None and "사업공고</h3>" in r.text:
-        # the announcement frame is there but its fields are not where they used to be
-        raise _no_verdict(f"IRIS announcement {aid}", "the page layout has changed; fields not found")
     if d is None:
-        return (f"IRIS has no public announcement page for id={aid} (the site answered with its "
-                f"front page). Check the id, or open {url}")
+        # An unknown id is redirected to the IRIS front page (main.do). Only that answer means
+        # "no such announcement"; any other page without the announcement frame is no verdict.
+        if is_front_page(r):
+            return (f"IRIS has no public announcement page for id={aid} (the site redirected to its "
+                    f"front page). Check the id, or open {url}")
+        raise _no_verdict(f"IRIS announcement {aid}",
+                          f"the page (HTTP {r.status_code}, {len(r.text):,} bytes) has no announcement "
+                          "frame and is not the front page; the layout may have changed")
+    if not d["fields"]:
+        raise _no_verdict(f"IRIS announcement {aid}", "the announcement frame is there but no fields "
+                          "were found; the layout may have changed")
     out = [f"IRIS announcement id={aid}"]
     out += [f"{k}: {v}" for k, v in d["fields"]]
     out.append(f"URL: {url}")
@@ -526,15 +583,40 @@ def _datago_reason(r: requests.Response) -> str:
         j = r.json()
     except ValueError:
         return ""
+    if not isinstance(j, dict):
+        return ""
     h = (j.get("OpenAPI_ServiceResponse") or {}).get("cmmMsgHeader") or {}
     code, msg = h.get("returnReasonCode", ""), (h.get("errMsg") or h.get("returnAuthMsg") or "")
     if code or msg:
         return f"{msg}{f' (code {code})' if code else ''}".strip()
     try:
-        hdr = j["response"][0]["header"]
+        hdr, _ = _msit_parts(j)
         return f"resultCode={hdr.get('resultCode')} {hdr.get('resultMsg', '')}".strip()
-    except (KeyError, IndexError, TypeError):
+    except (KeyError, IndexError, TypeError, AttributeError):
         return ""
+
+
+def _msit_parts(js: dict) -> tuple[dict, dict]:
+    """(header, body) from a data.go.kr JSON answer. The feed wraps them as a list of
+    one-key objects; some data.go.kr feeds use a plain object instead. Accept both."""
+    resp = js["response"]
+    if isinstance(resp, dict):
+        return resp.get("header") or {}, resp.get("body") or {}
+    hdr, body = {}, {}
+    for part in resp:
+        if isinstance(part, dict):
+            hdr = part.get("header", hdr)
+            body = part.get("body", body)
+    return hdr or {}, body or {}
+
+
+def _msit_items(body: dict) -> list[dict]:
+    items = body.get("items") or []
+    if isinstance(items, dict):  # {"item": [...]} or {"item": {...}}
+        items = items.get("item") or []
+        items = items if isinstance(items, list) else [items]
+        return [x for x in items if isinstance(x, dict)]
+    return [x.get("item", x) if isinstance(x, dict) else {} for x in items]
 
 
 @mcp.tool()
@@ -558,13 +640,15 @@ def msit_announcements(page: int = 1, pages: int = 1, query: str = "") -> str:
     total = None
     stop = ""
     for p in range(page, last + 1):
+        if p > page:
+            time.sleep(PAGE_PAUSE)
         try:
             r = requests.get(MSIT_URL, params={"serviceKey": key, "pageNo": p, "numOfRows": MSIT_PAGE_SIZE,
                                                "returnType": "json"},
                              headers={"User-Agent": USER_AGENT}, timeout=25)
         except requests.RequestException as e:
             if not rows:
-                raise _no_verdict("data.go.kr", f"{type(e).__name__}: {e}") from e
+                raise _no_verdict("data.go.kr", f"{type(e).__name__}: {e}") from None
             stop = f"page {p}: request failed ({type(e).__name__}); stopped there."
             break
         if r.status_code == 403 or r.text.lstrip().startswith("Forbidden"):
@@ -572,27 +656,33 @@ def msit_announcements(page: int = 1, pages: int = 1, query: str = "") -> str:
             raise _no_verdict("data.go.kr", "403 Forbidden" + (f" - {reason}" if reason else "")
                               + ". The key is wrong or dataset 15074634 is not approved for it.")
         try:
-            js = r.json()
-            hdr = js["response"][0]["header"]
-            body = js["response"][1]["body"]
-        except (ValueError, KeyError, IndexError, TypeError):
+            hdr, body = _msit_parts(r.json())
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             msg = f"unexpected response (HTTP {r.status_code}): {r.text[:200]}"
             if not rows:
                 raise _no_verdict("data.go.kr", msg)
             stop = f"page {p}: {msg}; stopped there."
             break
         rc = str(hdr.get("resultCode", "")).strip()
-        if rc and rc != "00":
+        if rc != "00":
             msg = f"resultCode={rc} {hdr.get('resultMsg', '')}"
             if not rows:
                 raise _no_verdict("data.go.kr", msg)
             stop = f"page {p}: {msg}; stopped there."
             break
-        total = body.get("totalCount")
-        items = [x.get("item", {}) for x in body.get("items", []) or []]
+        try:
+            total = int(body.get("totalCount"))
+        except (TypeError, ValueError):
+            total = None
+        items = _msit_items(body)
         if not items:
-            if p < last:
-                stop = f"page {p} was empty; read pages {page}..{p - 1} of {page}..{last}."
+            # an empty page is the end of the feed only when the feed total says so
+            if total is None or (p - 1) * MSIT_PAGE_SIZE < total:
+                msg = (f"page {p} was empty although the feed total is {total}"
+                       if total is not None else f"page {p} was empty and the feed gave no total")
+                if not rows:
+                    raise _no_verdict("data.go.kr", msg)
+                stop = f"{msg}; read pages {page}..{p - 1} of {page}..{last}."
             break
         read.append(p)
         rows += items
@@ -605,9 +695,9 @@ def msit_announcements(page: int = 1, pages: int = 1, query: str = "") -> str:
     out.append(f"MSIT announcements: {len(shown)} shown of {len(rows)} read ({span}, 10 per page; feed total {total})"
                + (f", filtered by [{', '.join(terms)}]" if terms else "") + ".")
     for it in shown:
-        out.append(f"  [{it.get('pressDt')}] {it.get('subject')}")
+        out.append(f"  [{it.get('pressDt')}] {mask_contacts(str(it.get('subject') or ''))}")
         if it.get("deptName"):
-            out.append(f"      {it.get('deptName')}")
+            out.append(f"      {mask_contacts(str(it.get('deptName')))}")
         if it.get("viewUrl"):
             out.append(f"      {it.get('viewUrl')}")
     return _redact_key("\n".join(out))
@@ -631,13 +721,21 @@ def source_status() -> str:
             r = requests.get(MSIT_URL, params={"serviceKey": _datago_key(), "pageNo": 1, "numOfRows": 1,
                                                "returnType": "json"},
                              headers={"User-Agent": USER_AGENT}, timeout=20)
+            verdict = ""
             if r.status_code == 200 and not r.text.lstrip().startswith("Forbidden"):
-                lines.append("  data.go.kr MSIT feed: reachable")
+                try:
+                    hdr, body = _msit_parts(r.json())
+                    rc = str(hdr.get("resultCode", "")).strip()
+                    verdict = (f"reachable, {body.get('totalCount')} announcements" if rc == "00"
+                               else f"answered resultCode={rc} {hdr.get('resultMsg', '')}".rstrip())
+                except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                    verdict = f"answered HTTP 200 but not in the expected format ({len(r.text)} bytes)"
             else:
-                lines.append(f"  data.go.kr MSIT feed: HTTP {r.status_code} {_datago_reason(r)}".rstrip())
+                verdict = f"HTTP {r.status_code} {_datago_reason(r)}".rstrip()
+            lines.append("  data.go.kr MSIT feed: " + verdict)
         except requests.RequestException as e:
             lines.append(f"  data.go.kr MSIT feed: ERROR {type(e).__name__}")
-    return "\n".join(lines)
+    return _redact_key("\n".join(lines))
 
 
 @mcp.tool()
@@ -653,7 +751,7 @@ def iris_raw(status: str = "open", page: int = 1) -> str:
     try:
         d = _iris_page(STATUS_CODES[status], page)
     except Exception as e:  # noqa: BLE001
-        raise _no_verdict("the IRIS announcement list", f"{type(e).__name__}: {e}") from e
+        raise _no_verdict("the IRIS announcement list", f"{type(e).__name__}: {e}") from None
     body = json.dumps(d, ensure_ascii=False, indent=1)
     if len(body) <= 20000:
         return body
