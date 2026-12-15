@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "korea-rnd-grants-mcp"
+version = "0.1.0"
+description = "MCP server for Korean government R&D funding calls: search IRIS announcements from every ministry, read call details and attachments"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "earthmaker" }]
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["mcp", "korea", "research-funding", "grants", "iris", "r&d", "model-context-protocol"]
+classifiers = [
+  "Intended Audience :: Science/Research",
+  "Natural Language :: Korean",
+  "Programming Language :: Python :: 3",
+]
+dependencies = [
+  "mcp>=1.25,<2",
+  "requests>=2.28",
+  "tzdata; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+korea-rnd-grants-mcp = "korea_rnd_grants_mcp.server:main"
+
+[project.urls]
+Repository = "https://github.com/earthmaker/korea-rnd-grants-mcp"
+
+[tool.pytest.ini_options]
+markers = [
+  "live: calls the real IRIS / data.go.kr services (network; data.go.kr also needs DATA_GO_KR_KEY)",
+]
+addopts = "-m 'not live'"
