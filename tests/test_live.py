@@ -33,7 +33,7 @@ def test_detail_of_a_current_call_has_fields():
     assert ids
     d = S.announcement_detail(ids[0], max_chars=500)
     assert "공고명:" in d and "URL:" in d
-    assert not re.search(r"\(0\d{8,10}\)", d)  # contact phone numbers are not echoed
+    assert not S._PHONE_RE.search(d)  # phone numbers are masked
     assert "고객센터" not in d and "상담챗봇" not in d  # body stops before the site footer
 
 

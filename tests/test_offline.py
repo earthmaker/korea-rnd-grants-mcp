@@ -76,12 +76,27 @@ def test_missing_total_is_flagged(monkeypatch):
     assert "completeness cannot be checked" in warn
 
 
+def test_empty_page_under_page_cap_is_caught(monkeypatch):
+    pages = [[row(f"{p}{i}", "t") for i in range(10)] for p in range(1, 6)]
+    fake_pages(monkeypatch, pages, total=50, empty_from=2)
+    rows, warn, _ = S._iris_rows("closed", 3)
+    assert len(rows) == 10 and "should hold 30" in warn and "INCOMPLETE" in warn
+    assert not S._CACHE
+
+
+def test_repeated_ids_are_flagged_and_removed(monkeypatch):
+    fake_pages(monkeypatch, [[row("1", "a"), row("2", "b")], [row("2", "b"), row("3", "c")]], total=4)
+    rows, warn, _ = S._iris_rows("open", 15)
+    assert [r["ancmId"] for r in rows] == ["1", "2", "3"]
+    assert "appeared twice" in warn and not S._CACHE
+
+
 def test_page_cap_is_info_not_warning(monkeypatch):
-    pages = [[row(str(i), f"t{i}")] for i in range(1, 8)]
+    pages = [[row(f"{p}-{i}", "t") for i in range(10)] for p in range(1, 8)]
     fake_pages(monkeypatch, pages, total=19000)
     rows, warn, info = S._iris_rows("closed", 3)
-    assert len(rows) == 3 and warn == ""
-    assert "most recent 3 of 19000" in info
+    assert len(rows) == 30 and warn == ""
+    assert "most recent 30 of 19000" in info
 
 
 def test_whole_list_failure_raises_no_verdict(monkeypatch):
@@ -153,7 +168,7 @@ def test_test_announcements_dropped_and_reported(monkeypatch):
     assert "\n[D" not in out.split("Dropped")[1].split("\n\n", 1)[0]
 
 
-@pytest.mark.parametrize("title", ["TEST", "test 2", "테스트", "[TEST] 재생의료", "(테스트) 사업", "시험 공고"])
+@pytest.mark.parametrize("title", ["TEST", "test 2", "테스트", "[TEST] 신규사업", "(테스트) 사업", "시험 공고"])
 def test_is_test_true(title):
     assert S.is_test_announcement(title)
 
@@ -163,14 +178,24 @@ def test_is_test_false(title):
     assert not S.is_test_announcement(title)
 
 
-@pytest.mark.parametrize("kw", [{"status": "x"}, {"match": "x"}, {"order": "x"}, {"limit": 0}])
+@pytest.mark.parametrize("kw", [{"status": "x"}, {"match": "x"}, {"order": "x"}, {"limit": 0},
+                                {"within_days": -1}, {"max_pages": -1},
+                                {"status": "closed", "within_days": 7}])
 def test_bad_arguments(kw):
     out = S.search_announcements(**kw)
     assert "must" in out
 
 
+def test_closed_relevance_breaks_ties_by_newest(monkeypatch):
+    fake_pages(monkeypatch, [[row("1", "바이오", posted="2098-01-01", end="2098.02.01"),
+                              row("2", "바이오", posted="2098-06-01", end="2098.07.01")]])
+    out = S.search_announcements("바이오", status="closed", order="relevance")
+    assert out.index("id=2") < out.index("id=1") and "newest posting" in out
+
+
 def test_max_pages_is_capped(monkeypatch):
-    calls = fake_pages(monkeypatch, [[row(str(i), "t")] for i in range(1, 80)], total=79)
+    calls = fake_pages(monkeypatch, [[row(f"{p}-{i}", "t") for i in range(10)] for p in range(1, 80)],
+                       total=790)
     S.search_announcements(status="closed", max_pages=999)
     assert max(p for _, p in calls) == S.MAX_PAGES["closed"]
 
@@ -203,6 +228,34 @@ def test_parse_detail_without_attachments_stops_before_buttons():
     d = S.parse_detail(cut)
     assert d["attachments"] == []
     assert "2. 신청자격" in d["body"] and "고객센터" not in d["body"]
+
+
+def test_mask_contacts():
+    t = "문의처 : 사업담당자(042-612-8481, 8487) ☎ 02-6009-3934 / 0428697786 / hong@x.kr / 콜센터 1877-2041"
+    m = S.mask_contacts(t)
+    assert "8481" not in m and "3934" not in m and "0428697786" not in m and "hong@x.kr" not in m
+    assert "1877-2041" in m  # public help line, not a person
+    assert S.mask_contacts("2026-12-11 ~ 2026-12-17, 80백만원, NR_2026_096") == "2026-12-11 ~ 2026-12-17, 80백만원, NR_2026_096"
+
+
+def test_parse_detail_field_rules():
+    page = (FIX / "view_synthetic.html").read_text(encoding="utf-8")
+    page = page.replace('<li class="write col-md-6"><strong>공고번호</strong>',
+                        '<li class="write col-md-6"><strong>문의처</strong><span>02-123-4567</span></li>'
+                        '<li class="write col-md-6"><strong>접수 개시 여부</strong><span><p>개시</p>※ 미개시면 연락</span></li>'
+                        '<li class="write col-md-6"><strong>공고번호</strong>')
+    page = page.replace("2099-01-01 ~ 2099-01-31</span>", "<span>2099-01-01</span> ~ <span>2099-01-31</span></span>")
+    d = S.parse_detail(page)
+    f = dict(d["fields"])
+    assert "문의처" not in f
+    assert f["접수 개시 여부"] == "개시"
+    assert f["접수기간"] == "2099-01-01 ~ 2099-01-31"
+
+
+def test_unparsed_attachment_is_reported():
+    page = (FIX / "view_synthetic.html").read_text(encoding="utf-8")
+    page = page.replace("'붙임 양식.zip' ,'2097152'", "'붙임'양식.zip' ,'2097152'")
+    assert S.parse_detail(page)["unparsed_attachments"] == 1
 
 
 def test_parse_detail_front_page_is_none():
@@ -241,6 +294,10 @@ def test_detail_found_not_found_and_failure(monkeypatch):
     assert "0000000000" not in out
     monkeypatch.setattr(S, "_sess", lambda: Sess(Resp("<html>front</html>")))
     assert "no public announcement page" in S.announcement_detail("999")
+    monkeypatch.setattr(S, "_sess", lambda: Sess(Resp('<h3 class="title_h1">사업공고</h3><div>new layout</div>')))
+    with pytest.raises(RuntimeError, match="layout has changed"):
+        S.announcement_detail("123")
+    assert "must" in S.announcement_detail("123", max_chars=-1)
     monkeypatch.setattr(S, "_sess", lambda: Sess(RuntimeError("timeout")))
     with pytest.raises(RuntimeError, match="No verdict"):
         S.announcement_detail("123")
@@ -253,10 +310,22 @@ def msit_body(items, total=4000, rc="00"):
                          {"body": {"totalCount": total, "items": [{"item": i} for i in items]}}]}
 
 
-def test_msit_needs_key(monkeypatch):
+def test_msit_without_key_says_off(monkeypatch):
     monkeypatch.delenv("DATA_GO_KR_KEY", raising=False)
-    with pytest.raises(RuntimeError, match="No verdict"):
+    assert S.msit_announcements().startswith("msit_announcements is off")
+
+
+def test_key_never_reaches_output(monkeypatch):
+    monkeypatch.setenv("DATA_GO_KR_KEY", "SECRET123abc%2B")  # URL-encoded form from the portal
+    assert S._datago_key() == "SECRET123abc+"
+
+    def boom(url, params, **k):
+        raise S.requests.ConnectionError(f"Max retries with url: /x?serviceKey=SECRET123abc%252B&pageNo=1 "
+                                         f"and SECRET123abc+ and SECRET123abc%2B")
+    monkeypatch.setattr(S.requests, "get", boom)
+    with pytest.raises(RuntimeError) as ei:
         S.msit_announcements()
+    assert "SECRET" not in str(ei.value) and "No verdict" in str(ei.value)
 
 
 def test_msit_403_reason(monkeypatch):
